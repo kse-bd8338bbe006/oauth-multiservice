@@ -1,0 +1,60 @@
+name: Main Build
+
+on:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  docker:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        svc: [orders-svc, payments-svc]
+    steps:
+      - uses: actions/checkout@v6
+      - uses: docker/setup-qemu-action@v3
+      - uses: docker/setup-buildx-action@v3
+      - name: Log in to GHCR
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Build and push (multi-arch)
+        uses: docker/build-push-action@v7
+        with:
+          context: ./${{ matrix.svc }}
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: |
+            ghcr.io/${{ github.repository_owner }}/${{ matrix.svc }}:${{ github.sha }}
+            ghcr.io/${{ github.repository_owner }}/${{ matrix.svc }}:latest
+
+  # Mirrors vuln-api / dpop-rs / oauth-jwt-lab: bump the image tag for BOTH services in the
+  # deployment repo so ArgoCD rolls out the new builds. Needs the org DEPLOYMENT_PAT secret.
+  update-deployment:
+    needs: docker
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout deployment repo
+        uses: actions/checkout@v6
+        with:
+          repository: ${{ github.repository_owner }}/kse-labs-deployment
+          token: ${{ secrets.DEPLOYMENT_PAT }}
+      - name: Update image tags
+        run: |
+          for svc in orders-svc payments-svc; do
+            sed -i "s|image: ghcr.io/${{ github.repository_owner }}/$svc:.*|image: ghcr.io/${{ github.repository_owner }}/$svc:${{ github.sha }}|" \
+              applications/$svc/deployment.yaml
+          done
+      - name: Commit and push
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add applications/orders-svc/deployment.yaml applications/payments-svc/deployment.yaml
+          git diff --cached --quiet || \
+            (git commit -m "deploy: oauth-multiservice ${{ github.sha }}" && git push)
